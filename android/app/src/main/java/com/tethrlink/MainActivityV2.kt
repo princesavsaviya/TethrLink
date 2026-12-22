@@ -36,8 +36,11 @@ import com.tethrlink.input.GestureInterpreter
 import com.tethrlink.input.InputCodec
 import com.tethrlink.input.PointerAction
 import com.tethrlink.input.VideoGeometry
+import com.tethrlink.net.ConnectionFailure
 import com.tethrlink.net.HelloMessage
+import com.tethrlink.net.SessionPhase
 import com.tethrlink.ui.ConnectionState
+import com.tethrlink.ui.ScanLog
 import com.tethrlink.ui.ConnectionScreen_OptionC
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CompletableDeferred
@@ -168,6 +171,12 @@ class MainActivityV2 : AppCompatActivity() {
     // the panel always ended on "No server found yet, retrying..." whatever
     // had actually happened.
     private val logState = mutableStateOf<List<String>>(emptyList())
+    // Why a session failed, held across the discovery restart that follows it.
+    // The teardown calls startDiscoveryListener(), which clears the panel, so
+    // a line appended by the failure itself never survived to be read —
+    // leaving a failed connect looking exactly like a failed scan (issue #2).
+    // Written from the streaming coroutine, read when discovery restarts.
+    @Volatile private var pendingFailureLine: String? = null
 
     // ── Touch input state (set up per connection, torn down on disconnect) ────
     // Written from the streaming coroutine (IO dispatcher), read from the main
@@ -501,9 +510,11 @@ class MainActivityV2 : AppCompatActivity() {
 
         logLines.clear()
         logState.value = emptyList()
-        appendLog("USB tethering active...")
-        appendLog("Listening on UDP port $DISCOVERY_PORT...")
-        appendLog("Waiting for TethrLink broadcast...")
+        // Seeded rather than appended one by one, so the carry-over that
+        // issue #2 turned on is covered by ScanLogTest instead of living
+        // untested inside an Activity.
+        ScanLog.opening(DISCOVERY_PORT, pendingFailureLine).forEach(::appendLog)
+        pendingFailureLine = null
 
         listenJob = ioScope.launch {
             var pendingIp   = autoConnectIp
@@ -699,9 +710,21 @@ class MainActivityV2 : AppCompatActivity() {
             // whichever job is *current*, each reconnect revived every
             // orphan rather than letting it stop.
             var renderJob: Job? = null
+            // Which leg failed decides whether the user hears about it: a
+            // session that dies before it starts is a setup problem and must
+            // be reported, while one that dies mid-stream is the silent
+            // recovery path this method is built around.
+            //
+            // The compiler warns that the STARTING assignment below is never
+            // used. It is wrong: the only reader is the catch block, and
+            // Kotlin's flow analysis does not model the exceptional edges
+            // into it. Confirmed against the bytecode — all four constants
+            // are loaded. Do not "clean this up".
+            var phase = SessionPhase.CONNECTING
             try {
                 val socket = Socket()
                 socket.connect(InetSocketAddress(ip, port), CONNECT_TIMEOUT_MS)
+                phase = SessionPhase.HANDSHAKING
                 val input = DataInputStream(socket.getInputStream())
 
                 val deviceName = android.os.Build.MODEL.toByteArray()
@@ -785,6 +808,7 @@ class MainActivityV2 : AppCompatActivity() {
 
                 socket.soTimeout = STREAM_TIMEOUT_MS
 
+                phase = SessionPhase.STARTING
                 val surfaceReady = CompletableDeferred<android.view.Surface>()
                 withContext(Dispatchers.Main) {
                     if (surfaceView.holder.surface.isValid) {
@@ -851,6 +875,7 @@ class MainActivityV2 : AppCompatActivity() {
 
                 var readBuf       = ByteArray(READ_BUF_SIZE)
                 var lastFrameTime = System.currentTimeMillis()
+                phase = SessionPhase.STREAMING
 
                 while (isActive) {
                     val frameSize = try {
@@ -876,7 +901,22 @@ class MainActivityV2 : AppCompatActivity() {
                 socket.close()
 
             } catch (e: Exception) {
-                // Ignore silent timeouts during recovery
+                // Silent timeouts during recovery stay silent — describe()
+                // returns null for those. A failure before the stream was
+                // ever up does not: unreported, the teardown below drops the
+                // UI back to "Scanning", which is what the screen shows when
+                // no server was ever found, so a cable problem reads as a
+                // discovery problem (issue #2).
+                // `isActive` distinguishes a session that broke from one that
+                // was deliberately torn down (stop, tether lost, a busy-retry
+                // superseding this attempt). A cancellation is not a fault and
+                // must not be reported as one. A surface timeout is: withTimeout
+                // cancels only its own scope, so this job is still active here.
+                if (isActive) {
+                    ConnectionFailure.describe(phase, e, "$ip:$port")?.let {
+                        pendingFailureLine = it
+                    }
+                }
             } finally {
                 // Tear down touch state with the connection: no button must be
                 // left "held" from this session, and no stale interpreter or
