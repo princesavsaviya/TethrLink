@@ -14,6 +14,9 @@ methods directly instead of a get_dbus_method(member, iface) protocol,
 which is not needed to exercise the logic under test here.
 """
 
+import gc
+import weakref
+
 import pytest
 
 from server.core import server_core
@@ -265,3 +268,125 @@ def test_cleanup_orphaned_sessions_never_raises_when_nothing_is_listening():
             raise RuntimeError("nothing here")
 
     server_core.cleanup_orphaned_sessions(_EmptyBus())  # must not raise
+
+
+# ── Issue #5: a session's display must not outlive its connection ──────────
+
+class _FakeSignalMatch:
+    """What `connect_to_signal` really returns.
+
+    `ProxyObject.connect_to_signal` is a thin wrapper over
+    `Bus.add_signal_receiver` (verified against the installed dbus-python),
+    which files the handler in the bus connection's own recipient tables and
+    hands back a `SignalMatch`. The bus outlives every session, so until that
+    match is removed the handler — and everything it closes over — stays
+    reachable from the bus. `SignalMatch.remove()` takes it back out of those
+    tables and the bus then holds nothing (also verified against the installed
+    dbus-python). Both halves are modelled here, because the handlers in
+    question close over the display.
+    """
+
+    def __init__(self, bus, signal_name):
+        self._bus = bus
+        self._signal_name = signal_name
+
+    def remove(self):
+        self._bus.handlers_by_signal.pop(self._signal_name, None)
+
+
+class _RetainedProxy:
+    """A fake proxy object that files its signal handlers on the bus."""
+
+    def __init__(self, bus, methods=None):
+        self._bus = bus
+        self._methods = methods or {}
+
+    def connect_to_signal(self, signal_name, handler, dbus_interface=None, **kw):
+        self._bus.handlers_by_signal[signal_name] = handler
+        return _FakeSignalMatch(self._bus, signal_name)
+
+    def __getattr__(self, name):
+        try:
+            return self._methods[name]
+        except KeyError:
+            raise AttributeError(name)
+
+
+class _RetainingBus:
+    """Routes the three paths a successful setup() touches, and keeps every
+    registered handler reachable until its match is removed."""
+
+    def __init__(self, session_path, stream_path):
+        self.handlers_by_signal = {}
+        self._session_path = session_path
+        self._stream_path = stream_path
+        self._display_context = None
+
+    @property
+    def retained_handlers(self):
+        return list(self.handlers_by_signal)
+
+    def deliver_stream_to(self, display):
+        """Mutter's PipeWireStreamAdded arrives while setup() is blocked in
+        `self._loop.run()`. In the app that dispatch is done by the GTK main
+        loop on the default context; here the signal is attached to the
+        display's own context so it lands mid-run() the same way."""
+        self._display_context = display._context
+
+    def _on_start(self):
+        handler = self.handlers_by_signal["PipeWireStreamAdded"]
+        source = server_core.GLib.idle_source_new()
+
+        def _dispatch(*_):
+            handler(42)
+            return False
+
+        source.set_callback(_dispatch)
+        source.attach(self._display_context)
+
+    def get_object(self, service_name, path):
+        if path == server_core.MUTTER_PATH:
+            return _RetainedProxy(self, {
+                "CreateSession": lambda props: self._session_path,
+            })
+        if path == self._session_path:
+            return _RetainedProxy(self, {
+                "RecordVirtual": lambda props: self._stream_path,
+                "Start": self._on_start,
+            })
+        if path == self._stream_path:
+            return _RetainedProxy(self)
+        return object()
+
+
+def test_close_releases_a_display_that_completed_setup(monkeypatch):
+    """Issue #5: setup() registers `Closed` and `PipeWireStreamAdded`
+    handlers that close over the display, and arms a 10 s timeout whose
+    callback does the same. None of them were ever taken down, so the bus
+    and the default main context went on holding every display the process
+    had ever built — and with each one, the private GLib.MainContext it
+    allocated in __init__, which is an eventfd apiece. On a USB-tethered
+    tablet that is one stranded display per unplug.
+    """
+    monkeypatch.setattr(server_core.dbus, "Interface", lambda obj, iface: obj)
+
+    session_path = "/org/gnome/Mutter/ScreenCast/Session/1"
+    stream_path = "/org/gnome/Mutter/ScreenCast/Stream/1"
+    bus = _RetainingBus(session_path, stream_path)
+
+    display = server_core.MutterVirtualDisplay(100, 100, bus=bus)
+    bus.deliver_stream_to(display)
+
+    assert display.setup() == 42, "fake stream never reached setup()"
+    assert bus.retained_handlers, "setup() registered no signal handlers"
+
+    gone = weakref.ref(display)
+    display.close()
+    del display
+    for _ in range(3):
+        gc.collect()
+
+    assert gone() is None, (
+        "the display survived close() — something it registered during "
+        "setup() is still holding it"
+    )

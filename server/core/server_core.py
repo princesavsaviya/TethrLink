@@ -722,6 +722,12 @@ class MutterVirtualDisplay:
         self._bus  = bus or dbus.SessionBus()
         self._context = GLib.MainContext()
         self._loop    = GLib.MainLoop(self._context)
+        # Everything setup() registers that outlives the call, so close() can
+        # take it down again. The bus connection is shared by every session
+        # and holds each signal handler until its match is removed, and those
+        # handlers close over this display — see close() (issue #5).
+        self._signal_matches = []
+        self._timeout_id = None
         # Task 5's input pairing: when both are given, this ScreenCast
         # session is created with remote-desktop-session-id set to
         # remote_input_session_id, binding it to remote_input's
@@ -797,18 +803,20 @@ class MutterVirtualDisplay:
                     except Exception:
                         log.exception("on_closed callback raised")
 
-            session_obj.connect_to_signal("Closed", _on_closed, dbus_interface=MUTTER_SES_IF)
+            self._signal_matches.append(session_obj.connect_to_signal(
+                "Closed", _on_closed, dbus_interface=MUTTER_SES_IF))
 
             stream_path = str(session.RecordVirtual(
                 dbus.Dictionary({"cursor-mode": dbus.UInt32(1)}, signature="sv")
             ))
             self._stream_path = stream_path
             stream_obj = self._bus.get_object(MUTTER_BUS, stream_path)
-            stream_obj.connect_to_signal("PipeWireStreamAdded",
+            self._signal_matches.append(stream_obj.connect_to_signal(
+                "PipeWireStreamAdded",
                 lambda node_id: (setattr(self, "_node_id", int(node_id)),
                                  log.info("PipeWire node: %d", int(node_id)),
                                  self._loop.quit()),
-                dbus_interface=MUTTER_STR_IF)
+                dbus_interface=MUTTER_STR_IF))
 
             if self._paired:
                 # Paired: only the RemoteDesktop session's own Start() may be
@@ -820,10 +828,13 @@ class MutterVirtualDisplay:
             else:
                 session.Start()
 
-            GLib.timeout_add(MUTTER_SETUP_TIMEOUT_MS, lambda: (
+            self._timeout_id = GLib.timeout_add(MUTTER_SETUP_TIMEOUT_MS, lambda: (
                 setattr(self, "_error", "Timeout"), self._loop.quit()
             ))
-            self._loop.run()
+            try:
+                self._loop.run()
+            finally:
+                self._cancel_setup_timeout()
             self._in_setup = False
             if self._error:
                 raise RuntimeError(self._error)
@@ -847,7 +858,46 @@ class MutterVirtualDisplay:
             raise
         return self._node_id
 
+    def _cancel_setup_timeout(self):
+        """Disarm setup()'s timeout guard.
+
+        Its callback returns a 2-tuple, which GLib reads as truthy, so the
+        source does not remove itself after firing — it repeats every
+        MUTTER_SETUP_TIMEOUT_MS for the life of the process, holding this
+        display (and therefore its private main context) through the closure
+        and quitting whichever loop the display still points at. It has to be
+        removed by hand.
+        """
+        src_id, self._timeout_id = self._timeout_id, None
+        if src_id is not None:
+            try:
+                GLib.source_remove(src_id)
+            except Exception:
+                pass  # already fired and been removed
+
     def close(self):
+        try:
+            self._close_session()
+        finally:
+            # A session's display must not outlive its connection. The bus
+            # keeps every handler setup() registered, and each closes over
+            # this object, so without removing them the process accumulates
+            # one stranded display per connection — each holding the
+            # GLib.MainContext allocated in __init__, which costs an eventfd
+            # (issue #5).
+            self._cancel_setup_timeout()
+            for match in self._signal_matches:
+                try:
+                    match.remove()
+                except Exception:
+                    log.debug("Signal match already gone", exc_info=True)
+            self._signal_matches.clear()
+            loop, self._loop = self._loop, None
+            if loop is not None:
+                loop.quit()
+            self._context = None
+
+    def _close_session(self):
         if self._paired and self._remote_input is not None:
             # This ScreenCast session's own Stop() raises "must be stopped
             # from remote desktop session" once paired (same constraint as
@@ -1583,8 +1633,14 @@ class PipeWireCapture:
         silently drops upstream ones; gst_pad_push_event() is what actually
         propagates upstream to the peer (the encoder).
         """
+        pipeline = self._pipeline
+        if pipeline is None:
+            # Released already. This is the frame queue's overflow callback,
+            # so it can still fire after teardown; there is no pipeline left
+            # to resync and nothing worth reporting.
+            return
         try:
-            sink = self._pipeline.get_by_name("sink")
+            sink = pipeline.get_by_name("sink")
             if sink is None:
                 return
             pad = sink.get_static_pad("sink")
@@ -1756,14 +1812,55 @@ class PipeWireCapture:
         return False  # don't repeat
 
     def _release_pipeline(self):
-        """Set pipeline to NULL to free the PipeWire node."""
-        if not self._closed:
-            self._closed = True
-            self._pipeline.set_state(Gst.State.NULL)
-            if self.is_inter_frame:
-                # Wake any consumer blocked in get(), or shutdown hangs
-                # until the timeout expires.
-                self._sink_buffer.close()
+        """Stop the pipeline and drop everything that would outlive it.
+
+        set_state(NULL) frees the PipeWire node and nothing else. The appsink
+        holds a C-side reference to the bound `_on_sample`, and
+        add_signal_watch() leaves a GSource holding the bus, whose handlers
+        hold `_on_bus_error`/`_on_bus_eos`. Those are C -> Python edges, which
+        refcounting cannot see through and the cycle collector cannot cross,
+        so leaving either one in place keeps this capture — and the entire
+        encoder graph behind it — resident for the life of the process. Each
+        leaked pipeline measured ~155 MB RSS and 19 fds on a 1080p NVENC
+        session, per reconnect, which on a USB-tethered tablet means per
+        unplug and per display reconfiguration (issue #5).
+
+        Teardown is therefore the reverse of construction: break the C-side
+        references first, then stop the pipeline, then drop our own.
+        """
+        if self._closed:
+            return
+        self._closed = True
+
+        pipeline, self._pipeline = self._pipeline, None
+        if pipeline is not None:
+            sink = pipeline.get_by_name("sink")
+            if sink is not None:
+                sink.disconnect_by_func(self._on_sample)
+            gst_bus = pipeline.get_bus()
+            if gst_bus is not None:
+                gst_bus.disconnect_by_func(self._on_bus_error)
+                gst_bus.disconnect_by_func(self._on_bus_eos)
+                # The watch is a GSource on the default main context holding
+                # a reference to the bus; set_state(NULL) does not touch it.
+                gst_bus.remove_signal_watch()
+            pipeline.set_state(Gst.State.NULL)
+
+        if self.is_inter_frame:
+            # Wake any consumer blocked in get(), or shutdown hangs
+            # until the timeout expires.
+            self._sink_buffer.close()
+
+        # __init__ started the loop thread, so stopping it belongs here and
+        # not only in close(): the bus error/EOS path reaches this method
+        # through _release_and_notify() and never calls close(), and leaving
+        # the thread for ServerCore's own teardown to collect makes this
+        # object's cleanup depend on its caller finishing the job.
+        if self._loop is not None:
+            self._loop.quit()
+
+        self._jpegenc = None
+        self._flip = None
 
     def close(self):
         self._release_pipeline()
