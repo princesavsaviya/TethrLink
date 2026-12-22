@@ -727,7 +727,7 @@ class MutterVirtualDisplay:
         # and holds each signal handler until its match is removed, and those
         # handlers close over this display — see close() (issue #5).
         self._signal_matches = []
-        self._timeout_id = None
+        self._timeout_src = None
         # Task 5's input pairing: when both are given, this ScreenCast
         # session is created with remote-desktop-session-id set to
         # remote_input_session_id, binding it to remote_input's
@@ -828,9 +828,25 @@ class MutterVirtualDisplay:
             else:
                 session.Start()
 
-            self._timeout_id = GLib.timeout_add(MUTTER_SETUP_TIMEOUT_MS, lambda: (
-                setattr(self, "_error", "Timeout"), self._loop.quit()
-            ))
+            def _on_setup_timeout(*_):
+                self._error = "Timeout"
+                self._loop.quit()
+                return GLib.SOURCE_REMOVE
+
+            # Attached to this session's own context, not the default one.
+            # The loop below runs self._context, and a loop only dispatches
+            # the context it is running — a GLib.timeout_add() source lands
+            # on the default context, where this loop would never see it, so
+            # the guard could not interrupt the wait it exists to bound. That
+            # left setup() hanging forever on a Mutter that accepts Start()
+            # and then never emits PipeWireStreamAdded; it appeared to work
+            # only because the GTK main loop drives the default context from
+            # another thread and the callback happens to quit() across
+            # threads.
+            timeout_src = GLib.timeout_source_new(MUTTER_SETUP_TIMEOUT_MS)
+            timeout_src.set_callback(_on_setup_timeout)
+            timeout_src.attach(self._context)
+            self._timeout_src = timeout_src
             try:
                 self._loop.run()
             finally:
@@ -861,19 +877,18 @@ class MutterVirtualDisplay:
     def _cancel_setup_timeout(self):
         """Disarm setup()'s timeout guard.
 
-        Its callback returns a 2-tuple, which GLib reads as truthy, so the
-        source does not remove itself after firing — it repeats every
-        MUTTER_SETUP_TIMEOUT_MS for the life of the process, holding this
-        display (and therefore its private main context) through the closure
-        and quitting whichever loop the display still points at. It has to be
-        removed by hand.
+        It must be destroyed rather than merely dropped: an attached source
+        holds a reference to the context it is attached to, so the context
+        cannot finalise while it is still there, and the callback closes over
+        this display. Destroying it detaches it; clearing the attribute drops
+        the last reference to the callback with it.
         """
-        src_id, self._timeout_id = self._timeout_id, None
-        if src_id is not None:
+        src, self._timeout_src = self._timeout_src, None
+        if src is not None:
             try:
-                GLib.source_remove(src_id)
+                src.destroy()
             except Exception:
-                pass  # already fired and been removed
+                log.debug("Setup timeout source already gone", exc_info=True)
 
     def close(self):
         try:

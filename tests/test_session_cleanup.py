@@ -15,6 +15,7 @@ which is not needed to exercise the logic under test here.
 """
 
 import gc
+import threading
 import weakref
 
 import pytest
@@ -334,6 +335,11 @@ class _RetainingBus:
         self._display_context = display._context
 
     def _on_start(self):
+        if self._display_context is None:
+            # A Mutter that accepts Start() and then never emits the stream
+            # signal: the session exists, the handler is registered, nothing
+            # ever arrives. setup()'s timeout guard is the only way out.
+            return
         handler = self.handlers_by_signal["PipeWireStreamAdded"]
         source = server_core.GLib.idle_source_new()
 
@@ -390,3 +396,49 @@ def test_close_releases_a_display_that_completed_setup(monkeypatch):
         "the display survived close() — something it registered during "
         "setup() is still holding it"
     )
+
+
+def test_setup_times_out_when_the_stream_never_arrives(monkeypatch):
+    """setup() waits on a MainLoop running its own private GLib context, but
+    armed its timeout guard with `GLib.timeout_add`, which attaches to the
+    *default* context. A private-context loop never dispatches default-context
+    sources, so the guard could not fire on the loop it was meant to
+    interrupt. In the app that was survivable only because the GTK main loop
+    drives the default context from another thread and the handler calls
+    quit() across threads; with nothing driving it, setup() blocks forever
+    instead of failing — measured directly, a standalone harness hung until
+    it was killed.
+
+    A display whose PipeWire stream never shows up has to fail, not hang.
+    """
+    monkeypatch.setattr(server_core, "MUTTER_SETUP_TIMEOUT_MS", 200)
+    monkeypatch.setattr(server_core.dbus, "Interface", lambda obj, iface: obj)
+
+    session_path = "/org/gnome/Mutter/ScreenCast/Session/1"
+    stream_path = "/org/gnome/Mutter/ScreenCast/Stream/1"
+    # deliver_stream_to() is deliberately not called: nothing will ever
+    # dispatch the stream signal, and nothing drives the default context.
+    bus = _RetainingBus(session_path, stream_path)
+    display = server_core.MutterVirtualDisplay(100, 100, bus=bus)
+
+    outcome = {}
+
+    def run_setup():
+        try:
+            outcome["node"] = display.setup()
+        except BaseException as exc:
+            outcome["raised"] = exc
+
+    # Run off-thread so a regression fails the suite instead of hanging it.
+    worker = threading.Thread(target=run_setup, daemon=True)
+    worker.start()
+    worker.join(timeout=10.0)
+
+    assert not worker.is_alive(), (
+        "setup() never returned — the timeout guard cannot reach the loop "
+        "it is supposed to interrupt"
+    )
+    assert isinstance(outcome.get("raised"), RuntimeError), outcome
+    assert "Timeout" in str(outcome["raised"])
+
+    display.close()
